@@ -81,6 +81,11 @@ async function loadJSPM(): Promise<JSPMModule> {
   return defaultExport && 'JSPrintManager' in defaultExport ? defaultExport : mod;
 }
 
+function parseMm(value: string, fallback: number): number {
+  const parsed = parseFloat(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
 export default function BarcodesPage() {
   const [items, setItems] = useState<Item[]>([]);
   const [search, setSearch] = useState('');
@@ -88,10 +93,15 @@ export default function BarcodesPage() {
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [formData, setFormData] = useState<ItemFormData>(initialFormData);
   const [showSettings, setShowSettings] = useState(false);
+
+  // 2-up 38x25mm defaults with 0mm gaps
   const [labelWidth, setLabelWidth] = useState('38');
   const [labelHeight, setLabelHeight] = useState('25');
   const [labelColumns, setLabelColumns] = useState('2');
-  const [labelGap, setLabelGap] = useState('2');
+  const [labelGap, setLabelGap] = useState('0');       // Horizontal gap between columns (mm)
+  const [labelRowGap, setLabelRowGap] = useState('0'); // Vertical gap between rows (mm)
+  const [labelOffsetX, setLabelOffsetX] = useState('0'); // Horizontal shift calibration (mm)
+  const [labelOffsetY, setLabelOffsetY] = useState('0'); // Vertical shift calibration (mm)
 
   const [jspmStatus, setJspmStatus] = useState<ConnectionState>('connecting');
   const [printers, setPrinters] = useState<string[]>([]);
@@ -169,11 +179,17 @@ export default function BarcodesPage() {
     const savedLabelHeight = localStorage.getItem('labelHeight');
     const savedLabelColumns = localStorage.getItem('labelColumns');
     const savedLabelGap = localStorage.getItem('labelGap');
+    const savedLabelRowGap = localStorage.getItem('labelRowGap');
+    const savedLabelOffsetX = localStorage.getItem('labelOffsetX');
+    const savedLabelOffsetY = localStorage.getItem('labelOffsetY');
 
-    if (savedLabelWidth) setLabelWidth(savedLabelWidth.replace('mm', ''));
-    if (savedLabelHeight) setLabelHeight(savedLabelHeight.replace('mm', ''));
-    if (savedLabelColumns) setLabelColumns(savedLabelColumns);
-    if (savedLabelGap) setLabelGap(savedLabelGap.replace('mm', ''));
+    if (savedLabelWidth !== null) setLabelWidth(savedLabelWidth.replace('mm', ''));
+    if (savedLabelHeight !== null) setLabelHeight(savedLabelHeight.replace('mm', ''));
+    if (savedLabelColumns !== null) setLabelColumns(savedLabelColumns);
+    if (savedLabelGap !== null) setLabelGap(savedLabelGap.replace('mm', ''));
+    if (savedLabelRowGap !== null) setLabelRowGap(savedLabelRowGap.replace('mm', ''));
+    if (savedLabelOffsetX !== null) setLabelOffsetX(savedLabelOffsetX.replace('mm', ''));
+    if (savedLabelOffsetY !== null) setLabelOffsetY(savedLabelOffsetY.replace('mm', ''));
 
     void connectJSPM();
   }, [connectJSPM]);
@@ -231,38 +247,64 @@ export default function BarcodesPage() {
       }
 
       const selectedItemsList = items.filter(item => selectedItems.has(item.id));
-      const widthMm = parseFloat(labelWidth) || 38;
-      const heightMm = parseFloat(labelHeight) || 25;
+      const widthMm = Math.max(10, parseMm(labelWidth, 38));
+      const heightMm = Math.max(10, parseMm(labelHeight, 25));
       const cols = Math.max(1, parseInt(labelColumns, 10) || 2);
-      const colGapMm = parseFloat(labelGap) || 2;
-      const totalWidthMm = widthMm * cols + colGapMm * (cols - 1);
+      const colGapMm = Math.max(0, parseMm(labelGap, 0));
+      const rowGapMm = Math.max(0, parseMm(labelRowGap, 0));
+      const offsetXMm = parseMm(labelOffsetX, 0);
+      const offsetYMm = parseMm(labelOffsetY, 0);
+
+      const totalWidthMm = +(widthMm * cols + colGapMm * (cols - 1)).toFixed(2);
       const dotsPerMm = 8; // 203 DPI standard thermal printer
+      const xOffsetDots = Math.round(offsetXMm * dotsPerMm);
+      const yOffsetDots = Math.round(offsetYMm * dotsPerMm);
+      const leftPadDots = 12;
+
+      // Fit text cleanly within each column's dot width (Font "2" = 12 dots/char)
+      const maxChars = Math.max(8, Math.floor((widthMm * dotsPerMm - leftPadDots * 2) / 12));
 
       const clean = (text: string, maxLen: number) =>
         text.replace(/"/g, "'").replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen);
 
       let cmds = '';
       cmds += `SIZE ${totalWidthMm} mm, ${heightMm} mm\r\n`;
-      cmds += `GAP 3 mm, 0 mm\r\n`;
-      cmds += `DIRECTION 1\r\n`;
+      cmds += `GAP ${rowGapMm} mm, 0 mm\r\n`;
+      cmds += `OFFSET 0 mm\r\n`;
+      cmds += `DIRECTION 1,0\r\n`;
       cmds += `REFERENCE 0,0\r\n`;
+      if (rowGapMm > 0) {
+        cmds += `SET TEAR ON\r\n`;
+      }
 
       for (let i = 0; i < selectedItemsList.length; i += cols) {
         const rowItems = selectedItemsList.slice(i, i + cols);
         cmds += `CLS\r\n`;
 
         rowItems.forEach((item, colIndex) => {
-          const x = Math.round(colIndex * (widthMm + colGapMm) * dotsPerMm) + 12;
-          const name = clean(item.name, 20);
+          const colStartDots = Math.round(colIndex * (widthMm + colGapMm) * dotsPerMm);
+          const x = Math.max(0, colStartDots + leftPadDots + xOffsetDots);
+
+          const yBrand = Math.max(0, 10 + yOffsetDots);
+          const yName = Math.max(0, 34 + yOffsetDots);
+          const yPrice = Math.max(0, 58 + yOffsetDots);
+          const yBarcode = Math.max(0, 86 + yOffsetDots);
+
+          const name = clean(item.name, Math.min(20, maxChars));
           // Built-in TSPL fonts only support ASCII, so use Rs. instead of ₹
           const price = `Rs.${item.sellingPrice.toFixed(2)}`;
           const code = clean(item.barcode, 24);
-          const narrowBar = code.length > 10 ? 1 : 2;
 
-          cmds += `TEXT ${x},10,"2",0,1,1,"SONAKSHI BOUTIQUE"\r\n`;
-          cmds += `TEXT ${x},36,"2",0,1,1,"${name}"\r\n`;
-          cmds += `TEXT ${x},62,"2",0,1,1,"${price}"\r\n`;
-          cmds += `BARCODE ${x},92,"128",60,1,0,${narrowBar},2,"${code}"\r\n`;
+          // Code 128C packs digits 2-per-symbol; alphanumeric needs 1-dot narrow bars past 8 chars
+          const isNumericOnly = /^\d+$/.test(code);
+          const narrowBar = isNumericOnly
+            ? (code.length > 14 ? 1 : 2)
+            : (code.length > 8 ? 1 : 2);
+
+          cmds += `TEXT ${x},${yBrand},"2",0,1,1,"SONAKSHI BOUTIQUE"\r\n`;
+          cmds += `TEXT ${x},${yName},"2",0,1,1,"${name}"\r\n`;
+          cmds += `TEXT ${x},${yPrice},"2",0,1,1,"${price}"\r\n`;
+          cmds += `BARCODE ${x},${yBarcode},"128",54,1,0,${narrowBar},${narrowBar},"${code}"\r\n`;
         });
 
         cmds += `PRINT 1,1\r\n`;
@@ -300,486 +342,4 @@ export default function BarcodesPage() {
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-
-    if (!formData.name || !formData.category || !formData.sellingPrice || !formData.barcode) {
-      toast.error('Please fill in all required fields');
-      return;
-    }
-
-    const existingBarcode = items.find(i => i.barcode === formData.barcode);
-    if (existingBarcode) {
-      toast.error('Barcode already exists');
-      return;
-    }
-
-    const itemData: Item = {
-      id: crypto.randomUUID(),
-      name: formData.name,
-      sku: formData.sku || generateSKU(formData.category, formData.name),
-      barcode: formData.barcode,
-      category: formData.category,
-      purchasePrice: parseFloat(formData.purchasePrice) || 0,
-      sellingPrice: parseFloat(formData.sellingPrice),
-      stock: parseInt(formData.stock) || 0,
-      minStock: parseInt(formData.minStock) || 5,
-      unit: formData.unit,
-      description: formData.description,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-
-    await addItem(itemData);
-    const updatedItems = await getItems();
-    setItems(updatedItems);
-    toast.success('Item added successfully');
-
-    setSelectedItems(new Set([itemData.id]));
-
-    setIsDialogOpen(false);
-    setFormData(initialFormData);
-  };
-
-  const handleSaveSettings = () => {
-    localStorage.setItem('labelWidth', `${labelWidth}mm`);
-    localStorage.setItem('labelHeight', `${labelHeight}mm`);
-    localStorage.setItem('labelColumns', labelColumns);
-    localStorage.setItem('labelGap', `${labelGap}mm`);
-    setShowSettings(false);
-    toast.success('Label print settings saved');
-  };
-
-  const statusMeta: Record<ConnectionState, { label: string; dot: string }> = {
-    open: { label: 'JSPM Ready', dot: 'bg-emerald-500' },
-    connecting: { label: 'Connecting...', dot: 'bg-amber-400 animate-pulse' },
-    blocked: { label: 'JSPM Blocked', dot: 'bg-red-500' },
-    closed: { label: 'JSPM Disconnected', dot: 'bg-red-500' },
-  };
-
-  return (
-    <div className="p-8">
-      <div className="flex items-center justify-between mb-8">
-        <div>
-          <h1 className="text-3xl font-bold text-white">Barcode Labels</h1>
-          <p className="text-slate-400 mt-1">Generate and print barcode labels via JSPrintManager</p>
-        </div>
-        <div className="flex gap-3">
-          <Dialog open={showSettings} onOpenChange={setShowSettings}>
-            <DialogTrigger asChild>
-              <Button variant="outline" className="border-slate-700 text-slate-300 hover:bg-slate-800">
-                <Settings className="mr-2 h-4 w-4" />
-                Label Settings
-              </Button>
-            </DialogTrigger>
-            <DialogContent className="max-w-md bg-slate-900 border-slate-800">
-              <DialogHeader>
-                <DialogTitle className="text-white">Barcode Label Configuration</DialogTitle>
-              </DialogHeader>
-              <div className="space-y-6 pt-4">
-                <div>
-                  <Label className="text-slate-300">Layout Settings</Label>
-                  <div className="grid grid-cols-2 gap-4 mt-2">
-                    <div>
-                      <Label htmlFor="barcodeColumns" className="text-slate-400 text-xs">Columns (Strips)</Label>
-                      <Input
-                        id="barcodeColumns"
-                        type="number"
-                        value={labelColumns}
-                        onChange={(e) => setLabelColumns(e.target.value)}
-                        className="bg-slate-800 border-slate-600 text-white mt-1"
-                        placeholder="2"
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor="barcodeGap" className="text-slate-400 text-xs">Gap Between (mm)</Label>
-                      <Input
-                        id="barcodeGap"
-                        type="number"
-                        value={labelGap}
-                        onChange={(e) => setLabelGap(e.target.value)}
-                        className="bg-slate-800 border-slate-600 text-white mt-1"
-                        placeholder="2"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div>
-                  <Label className="text-slate-300">Label Size</Label>
-                  <div className="grid grid-cols-2 gap-4 mt-2">
-                    <div>
-                      <Label htmlFor="barcodeWidth" className="text-slate-400 text-xs">Width (mm)</Label>
-                      <Input
-                        id="barcodeWidth"
-                        type="number"
-                        value={labelWidth}
-                        onChange={(e) => setLabelWidth(e.target.value)}
-                        className="bg-slate-800 border-slate-600 text-white mt-1"
-                        placeholder="38"
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor="barcodeHeight" className="text-slate-400 text-xs">Height (mm)</Label>
-                      <Input
-                        id="barcodeHeight"
-                        type="number"
-                        value={labelHeight}
-                        onChange={(e) => setLabelHeight(e.target.value)}
-                        className="bg-slate-800 border-slate-600 text-white mt-1"
-                        placeholder="25"
-                      />
-                    </div>
-                  </div>
-                  <p className="text-xs text-slate-500 mt-2">Your size: 38×25mm (2-up), Common: 50×30mm</p>
-                </div>
-
-                <Button onClick={handleSaveSettings} className="w-full bg-gradient-to-r from-amber-500 to-orange-500 text-slate-900 font-bold">
-                  Save Settings
-                </Button>
-              </div>
-            </DialogContent>
-          </Dialog>
-
-          <Dialog open={isDialogOpen} onOpenChange={(open) => {
-            setIsDialogOpen(open);
-            if (!open) {
-              setFormData(initialFormData);
-            }
-          }}>
-            <DialogTrigger asChild>
-              <Button className="bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-slate-900 font-semibold">
-                <Plus className="mr-2 h-4 w-4" />
-                Add New Item
-              </Button>
-            </DialogTrigger>
-            <DialogContent className="max-w-2xl bg-slate-900 border-slate-800">
-              <DialogHeader>
-                <DialogTitle className="text-white">Add New Item & Generate Barcode</DialogTitle>
-              </DialogHeader>
-              <form onSubmit={handleSubmit} className="space-y-4">
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <Label className="text-slate-300">Name *</Label>
-                    <Input
-                      value={formData.name}
-                      onChange={(e) => setFormData(prev => ({ ...prev, name: e.target.value }))}
-                      className="bg-slate-800 border-slate-700 text-white"
-                      required
-                    />
-                  </div>
-                  <div>
-                    <Label className="text-slate-300">Category *</Label>
-                    <Select
-                      value={formData.category}
-                      onValueChange={(value) => setFormData(prev => ({ ...prev, category: value }))}
-                    >
-                      <SelectTrigger className="bg-slate-800 border-slate-700 text-white">
-                        <SelectValue placeholder="Select category" />
-                      </SelectTrigger>
-                      <SelectContent className="bg-slate-800 border-slate-700">
-                        {CATEGORIES.map((cat) => (
-                          <SelectItem key={cat} value={cat} className="text-white">{cat}</SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <Label className="text-slate-300">Barcode *</Label>
-                    <div className="flex gap-2">
-                      <Input
-                        value={formData.barcode}
-                        onChange={(e) => setFormData(prev => ({ ...prev, barcode: e.target.value }))}
-                        className="bg-slate-800 border-slate-700 text-white font-mono"
-                        required
-                      />
-                      <Button type="button" onClick={handleGenerateBarcode} variant="outline" className="border-slate-700">
-                        Gen
-                      </Button>
-                    </div>
-                  </div>
-                  <div>
-                    <Label className="text-slate-300">SKU</Label>
-                    <div className="flex gap-2">
-                      <Input
-                        value={formData.sku}
-                        onChange={(e) => setFormData(prev => ({ ...prev, sku: e.target.value }))}
-                        className="bg-slate-800 border-slate-700 text-white font-mono"
-                      />
-                      <Button type="button" onClick={handleGenerateSKU} variant="outline" className="border-slate-700 text-xs">
-                        Gen
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-
-                {formData.barcode && (
-                  <div className="flex justify-center p-4 bg-white rounded-lg">
-                    <BarcodeGenerator value={formData.barcode} height={60} />
-                  </div>
-                )}
-
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <Label className="text-slate-300">Purchase Price (₹)</Label>
-                    <Input
-                      type="number"
-                      step="0.01"
-                      value={formData.purchasePrice}
-                      onChange={(e) => setFormData(prev => ({ ...prev, purchasePrice: e.target.value }))}
-                      className="bg-slate-800 border-slate-700 text-white"
-                    />
-                  </div>
-                  <div>
-                    <Label className="text-slate-300">Selling Price (₹) *</Label>
-                    <Input
-                      type="number"
-                      step="0.01"
-                      value={formData.sellingPrice}
-                      onChange={(e) => setFormData(prev => ({ ...prev, sellingPrice: e.target.value }))}
-                      className="bg-slate-800 border-slate-700 text-white"
-                      required
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-3 gap-4">
-                  <div>
-                    <Label className="text-slate-300">Stock</Label>
-                    <Input
-                      type="number"
-                      value={formData.stock}
-                      onChange={(e) => setFormData(prev => ({ ...prev, stock: e.target.value }))}
-                      className="bg-slate-800 border-slate-700 text-white"
-                    />
-                  </div>
-                  <div>
-                    <Label className="text-slate-300">Min Stock Alert</Label>
-                    <Input
-                      type="number"
-                      value={formData.minStock}
-                      onChange={(e) => setFormData(prev => ({ ...prev, minStock: e.target.value }))}
-                      className="bg-slate-800 border-slate-700 text-white"
-                    />
-                  </div>
-                  <div>
-                    <Label className="text-slate-300">Unit</Label>
-                    <Select
-                      value={formData.unit}
-                      onValueChange={(value) => setFormData(prev => ({ ...prev, unit: value }))}
-                    >
-                      <SelectTrigger className="bg-slate-800 border-slate-700 text-white">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent className="bg-slate-800 border-slate-700">
-                        {UNITS.map((unit) => (
-                          <SelectItem key={unit} value={unit} className="text-white">{unit}</SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </div>
-
-                <div>
-                  <Label className="text-slate-300">Description</Label>
-                  <Input
-                    value={formData.description}
-                    onChange={(e) => setFormData(prev => ({ ...prev, description: e.target.value }))}
-                    className="bg-slate-800 border-slate-700 text-white"
-                  />
-                </div>
-
-                <div className="flex justify-end gap-3 pt-4">
-                  <Button type="button" variant="outline" onClick={() => setIsDialogOpen(false)} className="border-slate-700">
-                    Cancel
-                  </Button>
-                  <Button type="submit" className="bg-gradient-to-r from-amber-500 to-orange-500 text-slate-900">
-                    Add Item & Generate Barcode
-                  </Button>
-                </div>
-              </form>
-            </DialogContent>
-          </Dialog>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <Card className="lg:col-span-2 bg-slate-900/50 border-slate-800">
-          <CardHeader>
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <CardTitle className="text-white">Select Items</CardTitle>
-                <div className="flex items-center gap-2 px-2.5 py-1 rounded-full bg-slate-800 border border-slate-700 text-xs text-slate-300">
-                  <span className={`w-2 h-2 rounded-full ${statusMeta[jspmStatus].dot}`} />
-                  <span>{statusMeta[jspmStatus].label}</span>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <Select
-                  value={selectedPrinter}
-                  onValueChange={(value) => {
-                    setSelectedPrinter(value);
-                    localStorage.setItem('barcodePrinter', value);
-                  }}
-                  disabled={jspmStatus !== 'open' || printers.length === 0}
-                >
-                  <SelectTrigger className="w-[200px] h-8 bg-slate-800 border-slate-700 text-white text-xs">
-                    <SelectValue
-                      placeholder={
-                        jspmStatus === 'open'
-                          ? 'Select barcode printer'
-                          : statusMeta[jspmStatus].label
-                      }
-                    />
-                  </SelectTrigger>
-                  <SelectContent className="bg-slate-800 border-slate-700">
-                    {printers.map((printer) => (
-                      <SelectItem key={printer} value={printer} className="text-white text-xs">
-                        {printer}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void connectJSPM()}
-                  title="Reconnect JSPrintManager and refresh printers"
-                  className="border-slate-700 text-slate-300 px-2"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                </Button>
-
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={handleSelectAll}
-                  className="border-slate-700 text-slate-300"
-                >
-                  {selectedItems.size === filteredItems.length && filteredItems.length > 0
-                    ? 'Deselect All'
-                    : 'Select All'}
-                </Button>
-
-                <Button
-                  size="sm"
-                  onClick={() => void handlePrintSelected()}
-                  disabled={selectedItems.size === 0 || isPrinting}
-                  className="bg-gradient-to-r from-amber-500 to-orange-500 text-slate-900"
-                >
-                  <Printer className="mr-2 h-4 w-4" />
-                  {isPrinting ? 'Printing...' : `Print (${selectedItems.size})`}
-                </Button>
-              </div>
-            </div>
-            <div className="relative mt-4">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-500" />
-              <Input
-                placeholder="Search items..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                className="pl-10 bg-slate-800 border-slate-700 text-white"
-              />
-            </div>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-2 max-h-[600px] overflow-y-auto">
-              {filteredItems.length === 0 ? (
-                <div className="text-center text-slate-500 py-8">
-                  No items found
-                </div>
-              ) : (
-                filteredItems.map((item) => (
-                  <div
-                    key={item.id}
-                    onClick={() => handleToggleSelection(item.id)}
-                    className={`p-4 rounded-lg border cursor-pointer transition-all ${
-                      selectedItems.has(item.id)
-                        ? 'bg-amber-500/20 border-amber-500/50'
-                        : 'bg-slate-800/50 border-slate-700 hover:border-slate-600'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <div className="flex-1">
-                        <p className="font-medium text-white">{item.name}</p>
-                        <div className="flex gap-4 mt-1">
-                          <p className="text-xs text-slate-400">SKU: {item.sku}</p>
-                          <p className="text-xs text-slate-400 font-mono">Barcode: {item.barcode}</p>
-                        </div>
-                        <p className="text-sm text-amber-400 font-semibold mt-1">₹{item.sellingPrice.toFixed(2)}</p>
-                      </div>
-                      <div className={`w-5 h-5 rounded border-2 flex items-center justify-center ${
-                        selectedItems.has(item.id)
-                          ? 'bg-amber-500 border-amber-500'
-                          : 'border-slate-600'
-                      }`}>
-                        {selectedItems.has(item.id) && (
-                          <svg className="w-3 h-3 text-slate-900" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
-                          </svg>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="bg-slate-900/50 border-slate-800">
-          <CardHeader>
-            <CardTitle className="text-white">Preview</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-4">
-              {selectedItems.size === 0 ? (
-                <div className="text-center text-slate-500 py-12">
-                  Select items to preview labels
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  <p className="text-sm text-slate-400">
-                    {selectedItems.size} label{selectedItems.size !== 1 ? 's' : ''} selected
-                  </p>
-                  <div className="space-y-3 max-h-[500px] overflow-y-auto">
-                    {items
-                      .filter(item => selectedItems.has(item.id))
-                      .slice(0, 5)
-                      .map((item) => (
-                        <div key={item.id} className="bg-white p-3 rounded-lg flex flex-col items-center">
-                          <p className="text-[7pt] font-bold text-slate-900 text-center tracking-wide">
-                            SONAKSHI BOUTIQUE
-                          </p>
-                          <p className="text-[8pt] font-semibold text-slate-900 text-center truncate max-w-full">
-                            {item.name}
-                          </p>
-                          <p className="text-[10pt] font-bold text-slate-900 text-center mb-1">
-                            ₹{item.sellingPrice.toFixed(2)}
-                          </p>
-                          <div className="flex justify-center w-full">
-                            <BarcodeGenerator value={item.barcode} width={1.5} height={30} />
-                          </div>
-                        </div>
-                      ))}
-                    {selectedItems.size > 5 && (
-                      <p className="text-xs text-slate-500 text-center">
-                        +{selectedItems.size - 5} more...
-                      </p>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-    </div>
-  );
-}
+  const handleSubmit = async (
