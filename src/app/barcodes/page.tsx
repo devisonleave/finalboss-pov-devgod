@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useRef } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -27,8 +27,8 @@ import {
   Plus,
   Search,
   Printer,
-  Download,
   Settings,
+  RefreshCw,
 } from 'lucide-react';
 
 const CATEGORIES = [
@@ -72,6 +72,15 @@ const initialFormData: ItemFormData = {
   sku: '',
 };
 
+type JSPMModule = typeof import('jsprintmanager');
+type ConnectionState = 'connecting' | 'open' | 'closed' | 'blocked';
+
+async function loadJSPM(): Promise<JSPMModule> {
+  const mod = await import('jsprintmanager');
+  const defaultExport = (mod as unknown as { default?: JSPMModule }).default;
+  return defaultExport && 'JSPrintManager' in defaultExport ? defaultExport : mod;
+}
+
 export default function BarcodesPage() {
   const [items, setItems] = useState<Item[]>([]);
   const [search, setSearch] = useState('');
@@ -83,7 +92,71 @@ export default function BarcodesPage() {
   const [labelHeight, setLabelHeight] = useState('25');
   const [labelColumns, setLabelColumns] = useState('2');
   const [labelGap, setLabelGap] = useState('2');
-  const printRef = useRef<HTMLDivElement>(null);
+
+  const [jspmStatus, setJspmStatus] = useState<ConnectionState>('connecting');
+  const [printers, setPrinters] = useState<string[]>([]);
+  const [selectedPrinter, setSelectedPrinter] = useState('');
+  const [isPrinting, setIsPrinting] = useState(false);
+
+  const syncJSPMState = useCallback(async () => {
+    try {
+      const JSPM = await loadJSPM();
+      const wsStatus = JSPM.JSPrintManager.websocket_status;
+
+      if (wsStatus === JSPM.WSStatus.Open) {
+        setJspmStatus('open');
+        const list = (await JSPM.JSPrintManager.getPrinters()) as string[];
+        const validPrinters = Array.isArray(list) ? list : [];
+        setPrinters(validPrinters);
+
+        const savedPrinter = localStorage.getItem('barcodePrinter');
+        setSelectedPrinter((current) => {
+          if (current && validPrinters.includes(current)) return current;
+          if (savedPrinter && validPrinters.includes(savedPrinter)) return savedPrinter;
+          return validPrinters[0] || '';
+        });
+      } else if (wsStatus === JSPM.WSStatus.Blocked) {
+        setJspmStatus('blocked');
+      } else if (wsStatus === JSPM.WSStatus.Closed) {
+        setJspmStatus('closed');
+      } else {
+        setJspmStatus('connecting');
+      }
+    } catch (err) {
+      console.error('JSPrintManager status check failed:', err);
+      setJspmStatus('closed');
+    }
+  }, []);
+
+  const connectJSPM = useCallback(async () => {
+    setJspmStatus('connecting');
+    try {
+      const JSPM = await loadJSPM();
+      JSPM.JSPrintManager.auto_reconnect = true;
+
+      if (
+        !JSPM.JSPrintManager.WS ||
+        JSPM.JSPrintManager.websocket_status === JSPM.WSStatus.Closed
+      ) {
+        JSPM.JSPrintManager.start();
+      }
+
+      if (JSPM.JSPrintManager.WS) {
+        const previousHandler = JSPM.JSPrintManager.WS.onStatusChanged;
+        JSPM.JSPrintManager.WS.onStatusChanged = () => {
+          if (typeof previousHandler === 'function') {
+            previousHandler();
+          }
+          void syncJSPMState();
+        };
+      }
+
+      await syncJSPMState();
+    } catch (err) {
+      console.error('JSPrintManager init error:', err);
+      setJspmStatus('closed');
+    }
+  }, [syncJSPMState]);
 
   useEffect(() => {
     async function loadItems() {
@@ -91,7 +164,7 @@ export default function BarcodesPage() {
       setItems(itemsData);
     }
     loadItems();
-    
+
     const savedLabelWidth = localStorage.getItem('labelWidth');
     const savedLabelHeight = localStorage.getItem('labelHeight');
     const savedLabelColumns = localStorage.getItem('labelColumns');
@@ -101,7 +174,9 @@ export default function BarcodesPage() {
     if (savedLabelHeight) setLabelHeight(savedLabelHeight.replace('mm', ''));
     if (savedLabelColumns) setLabelColumns(savedLabelColumns);
     if (savedLabelGap) setLabelGap(savedLabelGap.replace('mm', ''));
-  }, []);
+
+    void connectJSPM();
+  }, [connectJSPM]);
 
   const filteredItems = items.filter(item =>
     item.name.toLowerCase().includes(search.toLowerCase()) ||
@@ -129,165 +204,87 @@ export default function BarcodesPage() {
     }
   };
 
-    const handlePrintSelected = () => {
-      if (selectedItems.size === 0) {
-        toast.error('Please select items to print');
+  const handlePrintSelected = async () => {
+    if (selectedItems.size === 0) {
+      toast.error('Please select items to print');
+      return;
+    }
+
+    setIsPrinting(true);
+    try {
+      const JSPM = await loadJSPM();
+      const wsStatus = JSPM.JSPrintManager.websocket_status;
+
+      if (wsStatus !== JSPM.WSStatus.Open) {
+        const reason =
+          wsStatus === JSPM.WSStatus.Blocked
+            ? 'This website is blocked in JSPrintManager. Allow it in the JSPM tray app.'
+            : 'JSPrintManager v7 is not connected. Open the JSPM v7 app on the laptop and allow Local Network Access in Chrome.';
+        console.error('JSPM print blocked — websocket_status:', wsStatus);
+        toast.error(reason);
         return;
       }
-  
-      const printWindow = window.open('', '', 'width=800,height=600');
-      if (!printWindow) {
-        toast.error('Please allow pop-ups to print');
+
+      if (!selectedPrinter) {
+        toast.error('Please select your thermal barcode printer first');
         return;
       }
-  
+
       const selectedItemsList = items.filter(item => selectedItems.has(item.id));
-      const savedLabelWidth = localStorage.getItem('labelWidth') || '38mm';
-      const savedLabelHeight = localStorage.getItem('labelHeight') || '25mm';
-      const savedLabelColumns = parseInt(localStorage.getItem('labelColumns') || '1');
-      const savedLabelGap = localStorage.getItem('labelGap') || '2mm';
-      const savedorgsize = localStorage.getItem('ORG size');
-      const saveditemsize = localStorage.getItem('Item size');
-      const savedpricesize = localStorage.getItem('Price size');
-      
-      const widthNum = parseFloat(savedLabelWidth.replace('mm', ''));
-      const gapNum = parseFloat(savedLabelGap.replace('mm', ''));
-      const totalWidth = (widthNum * savedLabelColumns) + (gapNum * (savedLabelColumns - 1));
-      const totalWidthStr = `${totalWidth}mm`;
-  
-      printWindow.document.write(`
-        <!DOCTYPE html>
-        <html>
-          <head>
-            <title>Barcode Labels</title>
-            <style>
-              @page {
-                size: ${totalWidthStr} ${savedLabelHeight};
-                margin: 0;
-              }
-              * {
-                margin: 0;
-                padding: 0;
-                box-sizing: border-box;
-              }
-              body {
-                margin: 0;
-                padding: 0;
-                font-family: Arial, sans-serif;
-              }
-              .page-row {
-                display: flex;
-                width: ${totalWidthStr};
-                height: ${savedLabelHeight};
-                page-break-after: always;
-                overflow: hidden;
-              }
-              .page-row:last-child {
-                page-break-after: auto;
-              }
-              .label {
-                width: ${savedLabelWidth};
-                height: ${savedLabelHeight};
-                padding: 1.5mm;
-                box-sizing: border-box;
-                display: flex;
-                flex-direction: column;
-                justify-content: center;
-                align-items: center;
-                text-align: center;
-                position: relative;
-              }
-              .label-spacer {
-                width: ${savedLabelGap};
-                height: 100%;
-              }
-              .org-name {
-                font-size: 10pt;
-                font-weight: bold;
-                letter-spacing: 0.5px;
-                margin-bottom: 1px;
-              }
-              .item-name {
-                font-size: 10pt;
-                font-weight: 600;
-                margin-bottom: 1px;
-                max-width: 100%;
-                overflow: hidden;
-                text-overflow: ellipsis;
-                white-space: nowrap;
-              }
-              .item-price {
-                font-size: 10pt;
-                font-weight: bold;
-                margin-bottom: 2px;
-              }
-              .barcode-container {
-                display: flex;
-                justify-content: center;
-                align-items: center;
-                width: 100%;
-              }
-              .barcode-container img {
-                max-width: 100%;
-                height: auto;
-                display: block;
-                margin: 0 auto;
-              }
-            </style>
-          </head>
-          <body>
-      `);
-  
-      // Group items into rows
-      for (let i = 0; i < selectedItemsList.length; i += savedLabelColumns) {
-        const rowItems = selectedItemsList.slice(i, i + savedLabelColumns);
-        printWindow.document.write('<div class="page-row">');
-        
-        rowItems.forEach((item, index) => {
-          const canvas = document.createElement('canvas');
-          const JsBarcode = require('jsbarcode');
-          JsBarcode(canvas, item.barcode, {
-            format: 'CODE128',
-            width: 3.5,
-            height: 50,
-            displayValue: true,
-            fontSize: 13,
-            margin: 0,
-            textMargin: 1,
-          });
-  
-          printWindow.document.write(`
-            <div class="label">
-              <div class="org-name">SONAKSHI BOUTIQUE</div>
-              <div class="item-name">${item.name}</div>
-              <div class="item-price">₹${item.sellingPrice.toFixed(2)}</div>
-              <div class="barcode-container">
-                <img src="${canvas.toDataURL()}" />
-              </div>
-            </div>
-          `);
-  
-          if (index < rowItems.length - 1) {
-            printWindow.document.write('<div class="label-spacer"></div>');
-          }
+      const widthMm = parseFloat(labelWidth) || 38;
+      const heightMm = parseFloat(labelHeight) || 25;
+      const cols = Math.max(1, parseInt(labelColumns, 10) || 2);
+      const colGapMm = parseFloat(labelGap) || 2;
+      const totalWidthMm = widthMm * cols + colGapMm * (cols - 1);
+      const dotsPerMm = 8; // 203 DPI standard thermal printer
+
+      const clean = (text: string, maxLen: number) =>
+        text.replace(/"/g, "'").replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen);
+
+      let cmds = '';
+      cmds += `SIZE ${totalWidthMm} mm, ${heightMm} mm\r\n`;
+      cmds += `GAP 3 mm, 0 mm\r\n`;
+      cmds += `DIRECTION 1\r\n`;
+      cmds += `REFERENCE 0,0\r\n`;
+
+      for (let i = 0; i < selectedItemsList.length; i += cols) {
+        const rowItems = selectedItemsList.slice(i, i + cols);
+        cmds += `CLS\r\n`;
+
+        rowItems.forEach((item, colIndex) => {
+          const x = Math.round(colIndex * (widthMm + colGapMm) * dotsPerMm) + 12;
+          const name = clean(item.name, 20);
+          // Built-in TSPL fonts only support ASCII, so use Rs. instead of ₹
+          const price = `Rs.${item.sellingPrice.toFixed(2)}`;
+          const code = clean(item.barcode, 24);
+          const narrowBar = code.length > 10 ? 1 : 2;
+
+          cmds += `TEXT ${x},10,"2",0,1,1,"SONAKSHI BOUTIQUE"\r\n`;
+          cmds += `TEXT ${x},36,"2",0,1,1,"${name}"\r\n`;
+          cmds += `TEXT ${x},62,"2",0,1,1,"${price}"\r\n`;
+          cmds += `BARCODE ${x},92,"128",60,1,0,${narrowBar},2,"${code}"\r\n`;
         });
-        
-        printWindow.document.write('</div>');
+
+        cmds += `PRINT 1,1\r\n`;
       }
-  
-      printWindow.document.write(`
-          </body>
-        </html>
-      `);
-      printWindow.document.close();
-  
-      setTimeout(() => {
-        printWindow.print();
-        printWindow.close();
-      }, 250);
-  
-      toast.success(`Printing ${selectedItems.size} barcode labels`);
-    };
+
+      const cpj = new JSPM.ClientPrintJob();
+      cpj.clientPrinter = new JSPM.InstalledPrinter(selectedPrinter);
+      cpj.printerCommands = cmds;
+      await cpj.sendToClient();
+
+      toast.success(
+        `Sent ${selectedItemsList.length} barcode label${selectedItemsList.length !== 1 ? 's' : ''} to ${selectedPrinter}`
+      );
+    } catch (err) {
+      console.error('JSPrintManager barcode print error:', err);
+      toast.error(
+        err instanceof Error ? err.message : 'Failed to send barcodes to JSPrintManager'
+      );
+    } finally {
+      setIsPrinting(false);
+    }
+  };
 
   const handleGenerateBarcode = () => {
     const barcode = generateBarcode();
@@ -305,7 +302,7 @@ export default function BarcodesPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    
+
     if (!formData.name || !formData.category || !formData.sellingPrice || !formData.barcode) {
       toast.error('Please fill in all required fields');
       return;
@@ -337,106 +334,114 @@ export default function BarcodesPage() {
     const updatedItems = await getItems();
     setItems(updatedItems);
     toast.success('Item added successfully');
-    
+
     setSelectedItems(new Set([itemData.id]));
-    
+
     setIsDialogOpen(false);
     setFormData(initialFormData);
   };
 
-    const handleSaveSettings = () => {
-      localStorage.setItem('labelWidth', `${labelWidth}mm`);
-      localStorage.setItem('labelHeight', `${labelHeight}mm`);
-      localStorage.setItem('labelColumns', labelColumns);
-      localStorage.setItem('labelGap', `${labelGap}mm`);
-      setShowSettings(false);
-      toast.success('Label print settings saved');
-    };
+  const handleSaveSettings = () => {
+    localStorage.setItem('labelWidth', `${labelWidth}mm`);
+    localStorage.setItem('labelHeight', `${labelHeight}mm`);
+    localStorage.setItem('labelColumns', labelColumns);
+    localStorage.setItem('labelGap', `${labelGap}mm`);
+    setShowSettings(false);
+    toast.success('Label print settings saved');
+  };
 
-    return (
-      <div className="p-8">
-        <div className="flex items-center justify-between mb-8">
-          <div>
-            <h1 className="text-3xl font-bold text-white">Barcode Labels</h1>
-            <p className="text-slate-400 mt-1">Generate and print barcode labels</p>
-          </div>
-          <div className="flex gap-3">
-            <Dialog open={showSettings} onOpenChange={setShowSettings}>
-              <DialogTrigger asChild>
-                <Button variant="outline" className="border-slate-700 text-slate-300 hover:bg-slate-800">
-                  <Settings className="mr-2 h-4 w-4" />
-                  Label Settings
-                </Button>
-              </DialogTrigger>
-              <DialogContent className="max-w-md bg-slate-900 border-slate-800">
-                <DialogHeader>
-                  <DialogTitle className="text-white">Barcode Label Configuration</DialogTitle>
-                </DialogHeader>
-                <div className="space-y-6 pt-4">
-                  <div>
-                    <Label className="text-slate-300">Layout Settings</Label>
-                    <div className="grid grid-cols-2 gap-4 mt-2">
-                      <div>
-                        <Label htmlFor="barcodeColumns" className="text-slate-400 text-xs">Columns (Strips)</Label>
-                        <Input
-                          id="barcodeColumns"
-                          type="number"
-                          value={labelColumns}
-                          onChange={(e) => setLabelColumns(e.target.value)}
-                          className="bg-slate-800 border-slate-600 text-white mt-1"
-                          placeholder="2"
-                        />
-                      </div>
-                      <div>
-                        <Label htmlFor="barcodeGap" className="text-slate-400 text-xs">Gap Between (mm)</Label>
-                        <Input
-                          id="barcodeGap"
-                          type="number"
-                          value={labelGap}
-                          onChange={(e) => setLabelGap(e.target.value)}
-                          className="bg-slate-800 border-slate-600 text-white mt-1"
-                          placeholder="2"
-                        />
-                      </div>
+  const statusMeta: Record<ConnectionState, { label: string; dot: string }> = {
+    open: { label: 'JSPM Ready', dot: 'bg-emerald-500' },
+    connecting: { label: 'Connecting...', dot: 'bg-amber-400 animate-pulse' },
+    blocked: { label: 'JSPM Blocked', dot: 'bg-red-500' },
+    closed: { label: 'JSPM Disconnected', dot: 'bg-red-500' },
+  };
+
+  return (
+    <div className="p-8">
+      <div className="flex items-center justify-between mb-8">
+        <div>
+          <h1 className="text-3xl font-bold text-white">Barcode Labels</h1>
+          <p className="text-slate-400 mt-1">Generate and print barcode labels via JSPrintManager</p>
+        </div>
+        <div className="flex gap-3">
+          <Dialog open={showSettings} onOpenChange={setShowSettings}>
+            <DialogTrigger asChild>
+              <Button variant="outline" className="border-slate-700 text-slate-300 hover:bg-slate-800">
+                <Settings className="mr-2 h-4 w-4" />
+                Label Settings
+              </Button>
+            </DialogTrigger>
+            <DialogContent className="max-w-md bg-slate-900 border-slate-800">
+              <DialogHeader>
+                <DialogTitle className="text-white">Barcode Label Configuration</DialogTitle>
+              </DialogHeader>
+              <div className="space-y-6 pt-4">
+                <div>
+                  <Label className="text-slate-300">Layout Settings</Label>
+                  <div className="grid grid-cols-2 gap-4 mt-2">
+                    <div>
+                      <Label htmlFor="barcodeColumns" className="text-slate-400 text-xs">Columns (Strips)</Label>
+                      <Input
+                        id="barcodeColumns"
+                        type="number"
+                        value={labelColumns}
+                        onChange={(e) => setLabelColumns(e.target.value)}
+                        className="bg-slate-800 border-slate-600 text-white mt-1"
+                        placeholder="2"
+                      />
+                    </div>
+                    <div>
+                      <Label htmlFor="barcodeGap" className="text-slate-400 text-xs">Gap Between (mm)</Label>
+                      <Input
+                        id="barcodeGap"
+                        type="number"
+                        value={labelGap}
+                        onChange={(e) => setLabelGap(e.target.value)}
+                        className="bg-slate-800 border-slate-600 text-white mt-1"
+                        placeholder="2"
+                      />
                     </div>
                   </div>
-
-                  <div>
-                    <Label className="text-slate-300">Label Size</Label>
-                    <div className="grid grid-cols-2 gap-4 mt-2">
-                      <div>
-                        <Label htmlFor="barcodeWidth" className="text-slate-400 text-xs">Width (mm)</Label>
-                        <Input
-                          id="barcodeWidth"
-                          type="number"
-                          value={labelWidth}
-                          onChange={(e) => setLabelWidth(e.target.value)}
-                          className="bg-slate-800 border-slate-600 text-white mt-1"
-                          placeholder="38"
-                        />
-                      </div>
-                      <div>
-                        <Label htmlFor="barcodeHeight" className="text-slate-400 text-xs">Height (mm)</Label>
-                        <Input
-                          id="barcodeHeight"
-                          type="number"
-                          value={labelHeight}
-                          onChange={(e) => setLabelHeight(e.target.value)}
-                          className="bg-slate-800 border-slate-600 text-white mt-1"
-                          placeholder="25"
-                        />
-                      </div>
-                    </div>
-                    <p className="text-xs text-slate-500 mt-2">Your size: 38×25mm (2-up), Common: 50×30mm</p>
-                  </div>
-
-                  <Button onClick={handleSaveSettings} className="w-full bg-gradient-to-r from-amber-500 to-orange-500 text-slate-900 font-bold">
-                    Save Settings
-                  </Button>
                 </div>
-              </DialogContent>
-              </Dialog>
-            <Dialog open={isDialogOpen} onOpenChange={(open) => {
+
+                <div>
+                  <Label className="text-slate-300">Label Size</Label>
+                  <div className="grid grid-cols-2 gap-4 mt-2">
+                    <div>
+                      <Label htmlFor="barcodeWidth" className="text-slate-400 text-xs">Width (mm)</Label>
+                      <Input
+                        id="barcodeWidth"
+                        type="number"
+                        value={labelWidth}
+                        onChange={(e) => setLabelWidth(e.target.value)}
+                        className="bg-slate-800 border-slate-600 text-white mt-1"
+                        placeholder="38"
+                      />
+                    </div>
+                    <div>
+                      <Label htmlFor="barcodeHeight" className="text-slate-400 text-xs">Height (mm)</Label>
+                      <Input
+                        id="barcodeHeight"
+                        type="number"
+                        value={labelHeight}
+                        onChange={(e) => setLabelHeight(e.target.value)}
+                        className="bg-slate-800 border-slate-600 text-white mt-1"
+                        placeholder="25"
+                      />
+                    </div>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-2">Your size: 38×25mm (2-up), Common: 50×30mm</p>
+                </div>
+
+                <Button onClick={handleSaveSettings} className="w-full bg-gradient-to-r from-amber-500 to-orange-500 text-slate-900 font-bold">
+                  Save Settings
+                </Button>
+              </div>
+            </DialogContent>
+          </Dialog>
+
+          <Dialog open={isDialogOpen} onOpenChange={(open) => {
             setIsDialogOpen(open);
             if (!open) {
               setFormData(initialFormData);
@@ -604,25 +609,72 @@ export default function BarcodesPage() {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <Card className="lg:col-span-2 bg-slate-900/50 border-slate-800">
           <CardHeader>
-            <div className="flex items-center justify-between">
-              <CardTitle className="text-white">Select Items</CardTitle>
-              <div className="flex gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <CardTitle className="text-white">Select Items</CardTitle>
+                <div className="flex items-center gap-2 px-2.5 py-1 rounded-full bg-slate-800 border border-slate-700 text-xs text-slate-300">
+                  <span className={`w-2 h-2 rounded-full ${statusMeta[jspmStatus].dot}`} />
+                  <span>{statusMeta[jspmStatus].label}</span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Select
+                  value={selectedPrinter}
+                  onValueChange={(value) => {
+                    setSelectedPrinter(value);
+                    localStorage.setItem('barcodePrinter', value);
+                  }}
+                  disabled={jspmStatus !== 'open' || printers.length === 0}
+                >
+                  <SelectTrigger className="w-[200px] h-8 bg-slate-800 border-slate-700 text-white text-xs">
+                    <SelectValue
+                      placeholder={
+                        jspmStatus === 'open'
+                          ? 'Select barcode printer'
+                          : statusMeta[jspmStatus].label
+                      }
+                    />
+                  </SelectTrigger>
+                  <SelectContent className="bg-slate-800 border-slate-700">
+                    {printers.map((printer) => (
+                      <SelectItem key={printer} value={printer} className="text-white text-xs">
+                        {printer}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void connectJSPM()}
+                  title="Reconnect JSPrintManager and refresh printers"
+                  className="border-slate-700 text-slate-300 px-2"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                </Button>
+
                 <Button
                   variant="outline"
                   size="sm"
                   onClick={handleSelectAll}
                   className="border-slate-700 text-slate-300"
                 >
-                  {selectedItems.size === filteredItems.length ? 'Deselect All' : 'Select All'}
+                  {selectedItems.size === filteredItems.length && filteredItems.length > 0
+                    ? 'Deselect All'
+                    : 'Select All'}
                 </Button>
+
                 <Button
                   size="sm"
-                  onClick={handlePrintSelected}
-                  disabled={selectedItems.size === 0}
+                  onClick={() => void handlePrintSelected()}
+                  disabled={selectedItems.size === 0 || isPrinting}
                   className="bg-gradient-to-r from-amber-500 to-orange-500 text-slate-900"
                 >
                   <Printer className="mr-2 h-4 w-4" />
-                  Print ({selectedItems.size})
+                  {isPrinting ? 'Printing...' : `Print (${selectedItems.size})`}
                 </Button>
               </div>
             </div>
@@ -698,24 +750,24 @@ export default function BarcodesPage() {
                   </p>
                   <div className="space-y-3 max-h-[500px] overflow-y-auto">
                     {items
-                        .filter(item => selectedItems.has(item.id))
-                        .slice(0, 5)
-                        .map((item) => (
-                          <div key={item.id} className="bg-white p-3 rounded-lg flex flex-col items-center">
-                            <p className="text-[7pt] font-bold text-slate-900 text-center tracking-wide">
-                              SONAKSHI BOUTIQUE
-                            </p>
-                            <p className="text-[8pt] font-semibold text-slate-900 text-center truncate max-w-full">
-                              {item.name}
-                            </p>
-                            <p className="text-[10pt] font-bold text-slate-900 text-center mb-1">
-                              ₹{item.sellingPrice.toFixed(2)}
-                            </p>
-                            <div className="flex justify-center w-full">
-                              <BarcodeGenerator value={item.barcode} width={1.5} height={30} />
-                            </div>
+                      .filter(item => selectedItems.has(item.id))
+                      .slice(0, 5)
+                      .map((item) => (
+                        <div key={item.id} className="bg-white p-3 rounded-lg flex flex-col items-center">
+                          <p className="text-[7pt] font-bold text-slate-900 text-center tracking-wide">
+                            SONAKSHI BOUTIQUE
+                          </p>
+                          <p className="text-[8pt] font-semibold text-slate-900 text-center truncate max-w-full">
+                            {item.name}
+                          </p>
+                          <p className="text-[10pt] font-bold text-slate-900 text-center mb-1">
+                            ₹{item.sellingPrice.toFixed(2)}
+                          </p>
+                          <div className="flex justify-center w-full">
+                            <BarcodeGenerator value={item.barcode} width={1.5} height={30} />
                           </div>
-                        ))}
+                        </div>
+                      ))}
                     {selectedItems.size > 5 && (
                       <p className="text-xs text-slate-500 text-center">
                         +{selectedItems.size - 5} more...
@@ -728,8 +780,6 @@ export default function BarcodesPage() {
           </CardContent>
         </Card>
       </div>
-
-      <div ref={printRef} className="hidden" />
     </div>
   );
 }
