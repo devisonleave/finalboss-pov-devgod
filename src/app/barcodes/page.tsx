@@ -27,7 +27,6 @@ import {
   Plus,
   Search,
   Printer,
-  Settings,
   RefreshCw,
 } from 'lucide-react';
 
@@ -45,6 +44,20 @@ const CATEGORIES = [
 ];
 
 const UNITS = ['pcs', 'sets', 'pairs', 'meters', 'kg'];
+
+// Hardcoded TSPL calibration for 38x25mm 2-up roll (203 DPI = 8 dots/mm)
+const ROLL_CONFIG = {
+  canvasWidthMm: 80,   // 640 dots (headroom so Column 2 never clips on the right)
+  labelHeightMm: 25,   // 200 dots
+  rowGapMm: 3,         // Physical horizontal gap between rows
+  columns: 2,
+  colX: [104, 424] as const, // Exact 320-dot (40mm) pitch, shifted right to clear printhead margin
+  yBrand: 12,
+  yName: 36,
+  yPrice: 60,
+  yBarcode: 88,
+  barcodeHeight: 54,
+};
 
 interface ItemFormData {
   name: string;
@@ -72,29 +85,6 @@ const initialFormData: ItemFormData = {
   sku: '',
 };
 
-interface LabelConfig {
-  width: string;
-  height: string;
-  columns: string;
-  colGap: string;
-  rowGap: string;
-  offsetX: string;
-  offsetY: string;
-}
-
-const LABEL_CONFIG_STORAGE_KEY = 'barcodeLabelConfig_v2';
-
-// Calibrated defaults for 38x25mm 2-up die-cut roll (2mm col gap, 3mm row gap, 5mm left-clip fix)
-const DEFAULT_LABEL_CONFIG: LabelConfig = {
-  width: '38',
-  height: '25',
-  columns: '2',
-  colGap: '2',
-  rowGap: '3',
-  offsetX: '5',
-  offsetY: '0',
-};
-
 type JSPMModule = typeof import('jsprintmanager');
 type ConnectionState = 'connecting' | 'open' | 'closed' | 'blocked';
 
@@ -104,11 +94,6 @@ async function loadJSPM(): Promise<JSPMModule> {
   return defaultExport && 'JSPrintManager' in defaultExport ? defaultExport : mod;
 }
 
-function parseMm(value: string, fallback: number): number {
-  const parsed = parseFloat(value);
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
-
 export default function BarcodesPage() {
   const [items, setItems] = useState<Item[]>([]);
   const [search, setSearch] = useState('');
@@ -116,15 +101,6 @@ export default function BarcodesPage() {
   const [copiesPerItem, setCopiesPerItem] = useState('1');
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [formData, setFormData] = useState<ItemFormData>(initialFormData);
-  const [showSettings, setShowSettings] = useState(false);
-
-  const [labelWidth, setLabelWidth] = useState(DEFAULT_LABEL_CONFIG.width);
-  const [labelHeight, setLabelHeight] = useState(DEFAULT_LABEL_CONFIG.height);
-  const [labelColumns, setLabelColumns] = useState(DEFAULT_LABEL_CONFIG.columns);
-  const [labelGap, setLabelGap] = useState(DEFAULT_LABEL_CONFIG.colGap);
-  const [labelRowGap, setLabelRowGap] = useState(DEFAULT_LABEL_CONFIG.rowGap);
-  const [labelOffsetX, setLabelOffsetX] = useState(DEFAULT_LABEL_CONFIG.offsetX);
-  const [labelOffsetY, setLabelOffsetY] = useState(DEFAULT_LABEL_CONFIG.offsetY);
 
   const [jspmStatus, setJspmStatus] = useState<ConnectionState>('connecting');
   const [printers, setPrinters] = useState<string[]>([]);
@@ -197,23 +173,6 @@ export default function BarcodesPage() {
       setItems(itemsData);
     }
     loadItems();
-
-    try {
-      const raw = localStorage.getItem(LABEL_CONFIG_STORAGE_KEY);
-      if (raw) {
-        const saved = JSON.parse(raw) as Partial<LabelConfig>;
-        if (saved.width !== undefined) setLabelWidth(saved.width);
-        if (saved.height !== undefined) setLabelHeight(saved.height);
-        if (saved.columns !== undefined) setLabelColumns(saved.columns);
-        if (saved.colGap !== undefined) setLabelGap(saved.colGap);
-        if (saved.rowGap !== undefined) setLabelRowGap(saved.rowGap);
-        if (saved.offsetX !== undefined) setLabelOffsetX(saved.offsetX);
-        if (saved.offsetY !== undefined) setLabelOffsetY(saved.offsetY);
-      }
-    } catch {
-      // Ignore malformed saved config and keep calibrated roll defaults
-    }
-
     void connectJSPM();
   }, [connectJSPM]);
 
@@ -280,51 +239,24 @@ export default function BarcodesPage() {
         }
       }
 
-      const widthMm = Math.max(10, parseMm(labelWidth, 38));
-      const heightMm = Math.max(10, parseMm(labelHeight, 25));
-      const cols = Math.max(1, parseInt(labelColumns, 10) || 2);
-      const colGapMm = Math.max(0, parseMm(labelGap, 2));
-      const rowGapMm = Math.max(0, parseMm(labelRowGap, 3));
-      const offsetXMm = parseMm(labelOffsetX, 5);
-      const offsetYMm = parseMm(labelOffsetY, 0);
-
-      const totalWidthMm = +(widthMm * cols + colGapMm * (cols - 1)).toFixed(2);
-      const dotsPerMm = 8; // 203 DPI standard thermal printer
-      const xOffsetDots = Math.round(offsetXMm * dotsPerMm);
-      const yOffsetDots = Math.round(offsetYMm * dotsPerMm);
-      const leftPadDots = 12;
-
-      // Fit text cleanly within each 38mm column (Font "2" = 12 dots/char)
-      const maxChars = Math.max(8, Math.floor((widthMm * dotsPerMm - leftPadDots * 2) / 12));
-
       const clean = (text: string, maxLen: number) =>
         text.replace(/"/g, "'").replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen);
 
       let cmds = '';
-      cmds += `SIZE ${totalWidthMm} mm, ${heightMm} mm\r\n`;
-      cmds += `GAP ${rowGapMm} mm, 0 mm\r\n`;
+      cmds += `SIZE ${ROLL_CONFIG.canvasWidthMm} mm, ${ROLL_CONFIG.labelHeightMm} mm\r\n`;
+      cmds += `GAP ${ROLL_CONFIG.rowGapMm} mm, 0 mm\r\n`;
       cmds += `OFFSET 0 mm\r\n`;
       cmds += `DIRECTION 1\r\n`;
       cmds += `REFERENCE 0,0\r\n`;
-      if (rowGapMm > 0) {
-        cmds += `SET TEAR ON\r\n`;
-      }
+      cmds += `SET TEAR ON\r\n`;
 
-      for (let i = 0; i < labelsToPrint.length; i += cols) {
-        const rowItems = labelsToPrint.slice(i, i + cols);
+      for (let i = 0; i < labelsToPrint.length; i += ROLL_CONFIG.columns) {
+        const rowItems = labelsToPrint.slice(i, i + ROLL_CONFIG.columns);
         cmds += `CLS\r\n`;
 
         rowItems.forEach((item, colIndex) => {
-          const colStartDots = Math.round(colIndex * (widthMm + colGapMm) * dotsPerMm);
-          const x = Math.max(0, colStartDots + leftPadDots + xOffsetDots);
-
-          const yBrand = Math.max(0, 10 + yOffsetDots);
-          const yName = Math.max(0, 34 + yOffsetDots);
-          const yPrice = Math.max(0, 58 + yOffsetDots);
-          const yBarcode = Math.max(0, 86 + yOffsetDots);
-
-          const name = clean(item.name, Math.min(18, maxChars));
-          // Built-in TSPL fonts only support ASCII, so use Rs. instead of ₹
+          const x = ROLL_CONFIG.colX[colIndex];
+          const name = clean(item.name, 17);
           const price = `Rs.${item.sellingPrice.toFixed(2)}`;
           const code = clean(item.barcode, 24);
           const isNumericOnly = /^\d+$/.test(code);
@@ -332,10 +264,10 @@ export default function BarcodesPage() {
             ? (code.length > 12 ? 1 : 2)
             : (code.length > 8 ? 1 : 2);
 
-          cmds += `TEXT ${x},${yBrand},"2",0,1,1,"SONAKSHI BOUTIQUE"\r\n`;
-          cmds += `TEXT ${x},${yName},"2",0,1,1,"${name}"\r\n`;
-          cmds += `TEXT ${x},${yPrice},"2",0,1,1,"${price}"\r\n`;
-          cmds += `BARCODE ${x},${yBarcode},"128",56,1,0,${narrowBar},${narrowBar},"${code}"\r\n`;
+          cmds += `TEXT ${x},${ROLL_CONFIG.yBrand},"2",0,1,1,"SONAKSHI BOUTIQUE"\r\n`;
+          cmds += `TEXT ${x},${ROLL_CONFIG.yName},"2",0,1,1,"${name}"\r\n`;
+          cmds += `TEXT ${x},${ROLL_CONFIG.yPrice},"2",0,1,1,"${price}"\r\n`;
+          cmds += `BARCODE ${x},${ROLL_CONFIG.yBarcode},"128",${ROLL_CONFIG.barcodeHeight},1,0,${narrowBar},${narrowBar},"${code}"\r\n`;
         });
 
         cmds += `PRINT 1,1\r\n`;
@@ -414,41 +346,6 @@ export default function BarcodesPage() {
     setFormData(initialFormData);
   };
 
-  const handleSaveSettings = () => {
-    const config: LabelConfig = {
-      width: labelWidth,
-      height: labelHeight,
-      columns: labelColumns,
-      colGap: labelGap,
-      rowGap: labelRowGap,
-      offsetX: labelOffsetX,
-      offsetY: labelOffsetY,
-    };
-    localStorage.setItem(LABEL_CONFIG_STORAGE_KEY, JSON.stringify(config));
-    setShowSettings(false);
-    toast.success('Label print settings saved');
-  };
-
-  const handleResetSettings = () => {
-    setLabelWidth(DEFAULT_LABEL_CONFIG.width);
-    setLabelHeight(DEFAULT_LABEL_CONFIG.height);
-    setLabelColumns(DEFAULT_LABEL_CONFIG.columns);
-    setLabelGap(DEFAULT_LABEL_CONFIG.colGap);
-    setLabelRowGap(DEFAULT_LABEL_CONFIG.rowGap);
-    setLabelOffsetX(DEFAULT_LABEL_CONFIG.offsetX);
-    setLabelOffsetY(DEFAULT_LABEL_CONFIG.offsetY);
-    localStorage.setItem(LABEL_CONFIG_STORAGE_KEY, JSON.stringify(DEFAULT_LABEL_CONFIG));
-    toast.success('Reset to 38×25mm 2-up roll defaults');
-  };
-
-  const previewCols = Math.max(1, parseInt(labelColumns, 10) || 2);
-  const previewTotalWidth = +(
-    Math.max(10, parseMm(labelWidth, 38)) * previewCols +
-    Math.max(0, parseMm(labelGap, 2)) * (previewCols - 1)
-  ).toFixed(1);
-  const previewHeight = Math.max(10, parseMm(labelHeight, 25));
-  const previewRowGap = Math.max(0, parseMm(labelRowGap, 3));
-
   const statusMeta: Record<ConnectionState, { label: string; dot: string }> = {
     open: { label: 'JSPM Ready', dot: 'bg-emerald-500' },
     connecting: { label: 'Connecting...', dot: 'bg-amber-400 animate-pulse' },
@@ -464,147 +361,6 @@ export default function BarcodesPage() {
           <p className="text-slate-400 mt-1">Generate and print barcode labels via JSPrintManager</p>
         </div>
         <div className="flex gap-3">
-          <Dialog open={showSettings} onOpenChange={setShowSettings}>
-            <DialogTrigger asChild>
-              <Button variant="outline" className="border-slate-700 text-slate-300 hover:bg-slate-800">
-                <Settings className="mr-2 h-4 w-4" />
-                Label Settings
-              </Button>
-            </DialogTrigger>
-            <DialogContent className="max-w-md bg-slate-900 border-slate-800">
-              <DialogHeader>
-                <DialogTitle className="text-white">Barcode Label Configuration</DialogTitle>
-              </DialogHeader>
-              <div className="space-y-5 pt-4">
-                <div>
-                  <Label className="text-slate-300">Layout & Gaps</Label>
-                  <div className="grid grid-cols-3 gap-3 mt-2">
-                    <div>
-                      <Label htmlFor="barcodeColumns" className="text-slate-400 text-xs">Columns</Label>
-                      <Input
-                        id="barcodeColumns"
-                        type="number"
-                        min="1"
-                        value={labelColumns}
-                        onChange={(e) => setLabelColumns(e.target.value)}
-                        className="bg-slate-800 border-slate-600 text-white mt-1"
-                        placeholder="2"
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor="barcodeGap" className="text-slate-400 text-xs">Col Gap (mm)</Label>
-                      <Input
-                        id="barcodeGap"
-                        type="number"
-                        step="0.5"
-                        min="0"
-                        value={labelGap}
-                        onChange={(e) => setLabelGap(e.target.value)}
-                        className="bg-slate-800 border-slate-600 text-white mt-1"
-                        placeholder="2"
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor="barcodeRowGap" className="text-slate-400 text-xs">Row Gap (mm)</Label>
-                      <Input
-                        id="barcodeRowGap"
-                        type="number"
-                        step="0.5"
-                        min="0"
-                        value={labelRowGap}
-                        onChange={(e) => setLabelRowGap(e.target.value)}
-                        className="bg-slate-800 border-slate-600 text-white mt-1"
-                        placeholder="3"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div>
-                  <Label className="text-slate-300">Single Label Size</Label>
-                  <div className="grid grid-cols-2 gap-4 mt-2">
-                    <div>
-                      <Label htmlFor="barcodeWidth" className="text-slate-400 text-xs">Width (mm)</Label>
-                      <Input
-                        id="barcodeWidth"
-                        type="number"
-                        step="0.5"
-                        min="10"
-                        value={labelWidth}
-                        onChange={(e) => setLabelWidth(e.target.value)}
-                        className="bg-slate-800 border-slate-600 text-white mt-1"
-                        placeholder="38"
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor="barcodeHeight" className="text-slate-400 text-xs">Height (mm)</Label>
-                      <Input
-                        id="barcodeHeight"
-                        type="number"
-                        step="0.5"
-                        min="10"
-                        value={labelHeight}
-                        onChange={(e) => setLabelHeight(e.target.value)}
-                        className="bg-slate-800 border-slate-600 text-white mt-1"
-                        placeholder="25"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div>
-                  <Label className="text-slate-300">Alignment Offset (Fine-tune)</Label>
-                  <div className="grid grid-cols-2 gap-4 mt-2">
-                    <div>
-                      <Label htmlFor="barcodeOffsetX" className="text-slate-400 text-xs">Shift X (mm)</Label>
-                      <Input
-                        id="barcodeOffsetX"
-                        type="number"
-                        step="0.5"
-                        value={labelOffsetX}
-                        onChange={(e) => setLabelOffsetX(e.target.value)}
-                        className="bg-slate-800 border-slate-600 text-white mt-1"
-                        placeholder="5"
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor="barcodeOffsetY" className="text-slate-400 text-xs">Shift Y (mm)</Label>
-                      <Input
-                        id="barcodeOffsetY"
-                        type="number"
-                        step="0.5"
-                        value={labelOffsetY}
-                        onChange={(e) => setLabelOffsetY(e.target.value)}
-                        className="bg-slate-800 border-slate-600 text-white mt-1"
-                        placeholder="0"
-                      />
-                    </div>
-                  </div>
-                  <p className="text-xs text-slate-500 mt-2 font-mono">
-                    TSPL: SIZE {previewTotalWidth} mm, {previewHeight} mm | GAP {previewRowGap} mm, 0 mm
-                  </p>
-                </div>
-
-                <div className="flex gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={handleResetSettings}
-                    className="border-slate-700 text-slate-300"
-                  >
-                    Reset Defaults
-                  </Button>
-                  <Button
-                    onClick={handleSaveSettings}
-                    className="flex-1 bg-gradient-to-r from-amber-500 to-orange-500 text-slate-900 font-bold"
-                  >
-                    Save Settings
-                  </Button>
-                </div>
-              </div>
-            </DialogContent>
-          </Dialog>
-
           <Dialog open={isDialogOpen} onOpenChange={(open) => {
             setIsDialogOpen(open);
             if (!open) {
