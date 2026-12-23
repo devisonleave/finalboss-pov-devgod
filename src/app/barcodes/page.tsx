@@ -45,13 +45,14 @@ const CATEGORIES = [
 
 const UNITS = ['pcs', 'sets', 'pairs', 'meters', 'kg'];
 
-// Hardcoded TSPL calibration for 38x25mm 2-up roll (203 DPI = 8 dots/mm)
+// 1) Update ROLL_CONFIG near the top of page.tsx
 const ROLL_CONFIG = {
-  canvasWidthMm: 80,   // 640 dots (headroom so Column 2 never clips on the right)
-  labelHeightMm: 25,   // 200 dots
-  rowGapMm: 3,         // Physical horizontal gap between rows
+  canvasWidthMm: 80,
+  labelHeightMm: 25,
+  rowGapMm: 3,
   columns: 2,
-  colX: [104, 424] as const, // Exact 320-dot (40mm) pitch, shifted right to clear printhead margin
+  colX: [112, 432] as const, // +1mm nudge right to center the brand header
+  contentWidthDots: 216,     // Reference width for centering shorter text & barcodes
   yBrand: 12,
   yName: 36,
   yPrice: 60,
@@ -254,21 +255,34 @@ export default function BarcodesPage() {
         const rowItems = labelsToPrint.slice(i, i + ROLL_CONFIG.columns);
         cmds += `CLS\r\n`;
 
-        rowItems.forEach((item, colIndex) => {
-          const x = ROLL_CONFIG.colX[colIndex];
-          const name = clean(item.name, 17);
-          const price = `Rs.${item.sellingPrice.toFixed(2)}`;
-          const code = clean(item.barcode, 24);
-          const isNumericOnly = /^\d+$/.test(code);
-          const narrowBar = isNumericOnly
-            ? (code.length > 12 ? 1 : 2)
-            : (code.length > 8 ? 1 : 2);
+// 2) Replace the rowItems.forEach(...) block inside handlePrintSelected
+rowItems.forEach((item, colIndex) => {
+  const baseX = ROLL_CONFIG.colX[colIndex];
+  const brand = 'SONAKSHI BOUTIQUE';
+  const name = clean(item.name, 17);
+  const price = `Rs.${item.sellingPrice.toFixed(2)}`;
+  const code = clean(item.barcode, 24);
+  const isNumericOnly = /^\d+$/.test(code);
+  const narrowBar = isNumericOnly
+    ? (code.length > 12 ? 1 : 2)
+    : (code.length > 8 ? 1 : 2);
 
-          cmds += `TEXT ${x},${ROLL_CONFIG.yBrand},"2",0,1,1,"SONAKSHI BOUTIQUE"\r\n`;
-          cmds += `TEXT ${x},${ROLL_CONFIG.yName},"2",0,1,1,"${name}"\r\n`;
-          cmds += `TEXT ${x},${ROLL_CONFIG.yPrice},"2",0,1,1,"${price}"\r\n`;
-          cmds += `BARCODE ${x},${ROLL_CONFIG.yBarcode},"128",${ROLL_CONFIG.barcodeHeight},1,0,${narrowBar},${narrowBar},"${code}"\r\n`;
-        });
+  // Center shorter lines under SONAKSHI BOUTIQUE (~12 dots/char for TSPL Font "2")
+  const centerTextX = (text: string) =>
+    baseX + Math.max(0, Math.round((ROLL_CONFIG.contentWidthDots - text.length * 12) / 2));
+
+  // Center the Code 128 barcode inside each sticker
+  const barcodeModules = isNumericOnly
+    ? 11 + Math.floor(code.length / 2) * 11 + (code.length % 2 ? 22 : 0) + 11 + 13
+    : 11 + code.length * 11 + 11 + 13;
+  const barcodeX =
+    baseX + Math.max(0, Math.round((ROLL_CONFIG.contentWidthDots - barcodeModules * narrowBar) / 2));
+
+  cmds += `TEXT ${baseX},${ROLL_CONFIG.yBrand},"2",0,1,1,"${brand}"\r\n`;
+  cmds += `TEXT ${centerTextX(name)},${ROLL_CONFIG.yName},"2",0,1,1,"${name}"\r\n`;
+  cmds += `TEXT ${centerTextX(price)},${ROLL_CONFIG.yPrice},"2",0,1,1,"${price}"\r\n`;
+  cmds += `BARCODE ${barcodeX},${ROLL_CONFIG.yBarcode},"128",${ROLL_CONFIG.barcodeHeight},1,0,${narrowBar},${narrowBar},"${code}"\r\n`;
+});
 
         cmds += `PRINT 1,1\r\n`;
       }
